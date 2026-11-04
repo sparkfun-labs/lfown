@@ -76,6 +76,7 @@ export const ALSO_IN = {
     '31hoVYavdrwYVcbWoZtXpUvf84D5Zroqai2wSnkAmeta', // ACCRUE
     '5gDnzAC4EEFmTjFzFjHUXS7wx5Cdvi2NTKGZT61meta', // LFOWN
     '2rNBaMg5VAr1aMNCwAPdDZVgzzdTaNDebUnNqPFNmeta', // BASKET
+    'JCvQTE37BG4Ybn5nC7yWkFRpd2ACLaVyxM7KMM1mmeta', // COPE
   ],
 }
 
@@ -138,6 +139,15 @@ export const SPOTLIGHT = [
     // Trading opens 24 Oct 2026 at 22:00 UTC; $20k for 38.8% of 25.8M: $0.002 a token.
     opens: '2026-10-24T22:00:00Z',
     until: '2026-11-07',
+  },
+  {
+    mint: 'JCvQTE37BG4Ybn5nC7yWkFRpd2ACLaVyxM7KMM1mmeta',
+    symbol: 'COPE',
+    name: 'Cope',
+    icon: 'https://imagedelivery.net/HYEnlujCFMCgj6yA728xIw/5bae58e1-5e94-4987-6362-563961172700/public',
+    // Funded 3 Nov 2026, trading since 18:24 UTC; $50k for 38.8% of 25.8M: $0.005 a token.
+    opens: '2026-11-03T18:24:00Z',
+    until: '2026-11-17',
   },
 ]
 
