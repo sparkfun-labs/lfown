@@ -216,12 +216,45 @@ export function withSpotlight(coins, spotlit) {
   return out
 }
 
-export async function buildRegistry(_endpoint, { withExits = false, resolvedKey, resolvedCache, keep = new Set() } = {}) {
-  const res = await fetch(MARKET_API, { headers: { 'user-agent': UA, accept: 'application/json' } })
-  if (!res.ok) throw new Error(`metadao market api ${res.status}`)
-  const tickers = await res.json()
+/**
+ * MetaDAO's tickers, or null when its API is down. Down is not rare: on 21 Dec 2026 it
+ * answered 500 long enough for every stored copy of the catalogue to expire, and since
+ * the list of memes is built on the catalogue, the whole site stopped showing coins.
+ */
+async function metadaoTickers() {
+  try {
+    const res = await fetch(MARKET_API, { headers: { 'user-agent': UA, accept: 'application/json' } })
+    if (!res.ok) throw new Error(`metadao market api ${res.status}`)
+    const tickers = await res.json()
+    if (!Array.isArray(tickers)) throw new Error('metadao market api returned no list')
+    return { tickers }
+  } catch (e) {
+    return { error: e.message }
+  }
+}
 
-  const daos = tickers
+/**
+ * With MetaDAO down, the coins LFOwn already pairs memes with are still known — they
+ * are the `keep` set — and Jupiter can name and price them. Treasuries come from
+ * 01Resolved's stored copy further down. Such a catalogue says `degraded: true`, so
+ * the Worker can prefer its last complete copy and only borrow these prices.
+ */
+function keptOnly(keep) {
+  const listedByHand = new Set(EXTRA_QUOTES.map((q) => q.mint))
+  return [...keep].filter((mint) => !listedByHand.has(mint)).map((mint) => ({
+    mint, symbol: null, name: null, usdPrice: 0, liquidity: 0, treasury: 0,
+    treasuryVault: null, volume24h: 0, pool: null, since: null,
+  }))
+}
+
+export async function buildRegistry(_endpoint, { withExits = false, resolvedKey, resolvedCache, keep = new Set() } = {}) {
+  const { tickers, error: metadaoError } = await metadaoTickers()
+  if (metadaoError) {
+    if (!keep.size) throw new Error(metadaoError)
+    console.error(`registry: ${metadaoError}; listing the ${keep.size} coins memes are paired with from Jupiter instead`)
+  }
+
+  let daos = !tickers ? keptOnly(keep) : tickers
     .filter((t) => t.target_currency === USDC)
     .map((t) => ({
       mint: t.base_currency,
@@ -253,6 +286,7 @@ export async function buildRegistry(_endpoint, { withExits = false, resolvedKey,
         extra.set(t.id, {
           icon: t.icon, holders: t.holderCount ?? 0, mcap: t.mcap ?? 0,
           decimals: t.decimals, usdPrice: Number(t.usdPrice) || 0, liquidity: Number(t.liquidity) || 0,
+          symbol: t.symbol ?? null, name: t.name ?? null,
         })
       }
     } catch (e) {
@@ -262,9 +296,22 @@ export async function buildRegistry(_endpoint, { withExits = false, resolvedKey,
     }
   }
 
+  // Without MetaDAO, Jupiter is the only source of a name and a price. A coin it cannot
+  // price is dropped, as MetaDAO's unpriced ones are: a zero price breaks every figure.
+  if (!tickers) {
+    daos = daos
+      .map((d) => {
+        const j = extra.get(d.mint)
+        return j ? { ...d, symbol: j.symbol, name: j.name, usdPrice: j.usdPrice, liquidity: j.liquidity } : d
+      })
+      .filter((d) => d.usdPrice > 0 && d.symbol)
+  }
+
   const coins = []
   for (const d of daos) {
-    const { decimals, usdPrice: _, liquidity: __, ...decoration } = extra.get(d.mint) ?? { icon: null, holders: 0, mcap: 0 }
+    // Name and symbol stay MetaDAO's when it gave them; Jupiter's are anyone's to set.
+    const { decimals, usdPrice: _, liquidity: __, symbol: ___, name: ____, ...decoration } =
+      extra.get(d.mint) ?? { icon: null, holders: 0, mcap: 0 }
     // Every amount of a backing coin is scaled by 6 decimals unless it is listed by hand.
     // An ownership coin minted any other way would be mispriced a thousandfold on every
     // trade, so it is left out rather than offered.
@@ -304,5 +351,6 @@ export async function buildRegistry(_endpoint, { withExits = false, resolvedKey,
   listed.sort((a, b) => Number(Boolean(b.spotlight)) - Number(Boolean(a.spotlight))
     || (raisedAt.get(b.mint) ?? 0) - (raisedAt.get(a.mint) ?? 0)
     || Number(Boolean(b.featured)) - Number(Boolean(a.featured)) || b.treasury - a.treasury)
-  return { updatedAt: new Date().toISOString(), count: listed.length, coins: listed }
+  const out = { updatedAt: new Date().toISOString(), count: listed.length, coins: listed }
+  return metadaoError ? { ...out, degraded: true, metadaoError } : out
 }

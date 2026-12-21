@@ -142,9 +142,26 @@ async function readCatalogue(env) {
     const cached = await env.REGISTRY.get(CATALOGUE_KEY, 'json')
     if (cached) return cached
   }
-  const fresh = await buildCatalogue(env)
-  await writeCatalogue(env, fresh)
-  return fresh
+  return writeCatalogue(env, await buildCatalogue(env))
+}
+
+// The last catalogue built with MetaDAO up, kept without an expiry. When MetaDAO is
+// down, this is what is served — with today's prices from Jupiter laid over it — rather
+// than a list rebuilt from Jupiter alone, which knows no treasuries and no pools.
+const CATALOGUE_LAST_KEY = `${CATALOGUE_KEY}:last`
+
+/** A catalogue built without MetaDAO, laid over the last complete one if there is one. */
+function overLastGood(degraded, last) {
+  if (!last?.coins) return degraded
+  const prices = new Map(degraded.coins.map((c) => [c.mint, c.usdPrice]))
+  const coins = last.coins.map((c) => (prices.get(c.mint) > 0 ? { ...c, usdPrice: prices.get(c.mint) } : c))
+  // A coin paired for the first time since the last good copy is still listed.
+  const known = new Set(coins.map((c) => c.mint))
+  for (const c of degraded.coins) if (!known.has(c.mint)) coins.push(c)
+  return {
+    ...last, coins, count: coins.length, updatedAt: degraded.updatedAt,
+    degraded: true, metadaoError: degraded.metadaoError, lastGoodAt: last.updatedAt,
+  }
 }
 
 /** 01Resolved's figures, kept in KV between reads (see resolvedData in registry.mjs). */
@@ -178,26 +195,38 @@ async function configKeyNames(env) {
   return names
 }
 
+/** Stores a freshly built catalogue and returns what was stored, which is what to serve. */
 async function writeCatalogue(env, catalogue) {
-  if (env.REGISTRY) {
-    await env.REGISTRY.put(CATALOGUE_KEY, JSON.stringify(catalogue), { expirationTtl: CATALOGUE_TTL * 4 })
+  if (!env.REGISTRY) return catalogue
+  let stored = catalogue
+  if (catalogue.degraded) {
+    stored = overLastGood(catalogue, await env.REGISTRY.get(CATALOGUE_LAST_KEY, 'json').catch(() => null))
+  } else {
+    await env.REGISTRY.put(CATALOGUE_LAST_KEY, JSON.stringify(catalogue))
   }
+  // A stand-in is kept briefly: built while Jupiter was refusing too, it can be missing
+  // coins, and the next try may well have MetaDAO back.
+  await env.REGISTRY.put(CATALOGUE_KEY, JSON.stringify(stored), { expirationTtl: stored.degraded ? 300 : CATALOGUE_TTL * 4 })
+  return stored
 }
 
-// Builds in progress in this isolate, by name. Requests that land together share
-// the one already running rather than each starting their own.
+// Builds in progress in this isolate, by name. Requests that land together do not
+// each start their own: the later ones get null and wait for the stored copy.
 const inflight = new Map()
 
 /**
- * Runs `build` unless it is already running, in which case a caller in the same
- * isolate is handed the running build and a caller elsewhere gets null and serves
- * what it has. Two layers because neither is enough alone: KV cannot make the
- * check-and-set atomic, so a burst of requests in the same millisecond all found
- * the lock free — and a map in memory is only shared within one isolate. The lock
- * expires on its own if a build dies.
+ * Runs `build` unless it is already running, in which case the caller gets null and
+ * serves what it has, or waits for the build to land in KV. Two layers because
+ * neither is enough alone: KV cannot make the check-and-set atomic, so a burst of
+ * requests in the same millisecond all found the lock free — and a map in memory is
+ * only shared within one isolate. The lock expires on its own if a build dies.
  */
 function withLock(env, name, build) {
-  if (inflight.has(name)) return inflight.get(name)
+  // Not handed the running build itself: that promise belongs to the request that
+  // started it, and the runtime will not settle it for any other request once that
+  // one has ended ("This promise was created by a request that has since ended" —
+  // /api/launches and /api/fees, 21 Dec 2026). The caller waits for KV instead.
+  if (inflight.has(name)) return Promise.resolve(null)
   const run = (async () => {
     if (!env.REGISTRY) return build()
     const key = `rebuilding:${name}`
@@ -1106,8 +1135,13 @@ function rewriteCard(page, card) {
  * graduation request cost.
  */
 async function ourConfigs(env) {
-  const { coins } = await readCatalogue(env)
   if (!env.REGISTRY) return []
+  // The catalogue only names and prices the coins; which pools are ours comes from KV.
+  // Without it, Jupiter does the naming below, and the memes stay listed.
+  const { coins } = await readCatalogue(env).catch((e) => {
+    console.error(`launches: catalogue unavailable (${e.message}); naming every pair from Jupiter`)
+    return { coins: [] }
+  })
   // Every config LFOwn ever opened, read from KV itself rather than from the catalogue:
   // a coin that leaves the catalogue (MetaDAO misreporting its treasury, say) must not
   // take the memes launched against it off the site. Retired configs are read too: a
@@ -2376,9 +2410,15 @@ export default {
       console.warn(`unrecognised cron ${event.cron}: running the catalogue job. Does it match FEE_SWEEP, WATCH or CATALOGUE in worker.mjs?`)
     }
     ctx.waitUntil((async () => {
-      const catalogue = await buildCatalogue(env)
-      await writeCatalogue(env, catalogue)
-      await announcePumps(env, catalogue).catch((e) => console.error('pump posts failed:', e.message))
+      // A catalogue that cannot be built stops nothing else here: when it did, one
+      // MetaDAO outage also stopped the launches list, the fee report and graduations.
+      try {
+        const catalogue = await writeCatalogue(env, await buildCatalogue(env))
+        // A stand-in catalogue carries old 24h changes; posting from it would announce stale pumps.
+        if (!catalogue.degraded) await announcePumps(env, catalogue).catch((e) => console.error('pump posts failed:', e.message))
+      } catch (e) {
+        console.error(`catalogue rebuild failed: ${e.message}`)
+      }
       if (env.REGISTRY) {
         await freshenLaunches(env).catch((e) => console.error('launches refresh failed:', e.message))
         // Warmed here so that visitors read it rather than build it.

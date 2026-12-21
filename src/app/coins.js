@@ -172,9 +172,20 @@ window.addEventListener('lfown:wallet-change', (e) => {
 
 // ── data ─────────────────────────────────────────────────────────────────────
 let cache = null
+// True while the Worker is still rebuilding its list: the empty answer it gives then
+// is not "nothing launched", and is not kept, so the next look asks again.
+let listPending = false
 async function launches() {
-  if (!cache) cache = (await fetch('/api/launches').then((r) => r.json())).launches ?? []
-  return cache
+  if (cache) return cache
+  const res = await fetch('/api/launches')
+  // A failing Worker answers with an HTML error page; parsing that as JSON threw out of
+  // the page and left it on "Loading…" for good (21 Dec 2026).
+  if (!res.ok) throw new Error(`the list of coins is unavailable right now (${res.status})`)
+  const body = await res.json()
+  listPending = Boolean(body.pending)
+  const list = body.launches ?? []
+  if (!listPending) cache = list
+  return list
 }
 
 /** The metadata JSON the launch published: image, links, description. Fetched once per coin. */
@@ -447,10 +458,19 @@ async function renderList() {
     badge.hidden = false
   }).catch(() => {})
 
-  const coins = await launches()
   const box = $('#sections')
+  let coins
+  try {
+    coins = await launches()
+  } catch (e) {
+    console.error('launches unavailable:', e.message)
+    box.innerHTML = '<p class="skel">The coins could not be loaded right now. <a href="/">Try again</a> in a minute.</p>'
+    return
+  }
   if (!coins.length) {
-    box.innerHTML = '<p class="skel">Nothing launched yet. <a href="/launch">Be the first</a>.</p>'
+    box.innerHTML = listPending
+      ? '<p class="skel">The list of coins is being rebuilt. <a href="/">Try again</a> in a minute.</p>'
+      : '<p class="skel">Nothing launched yet. <a href="/launch">Be the first</a>.</p>'
     return
   }
 
@@ -552,11 +572,14 @@ async function renderCoin(mint) {
 
   // Straight from chain, not from the cached list: a coin launched moments ago is
   // not in the catalogue yet, and its own page has no business refusing to open.
-  let coin = (await launches()).find((c) => c.baseMint === mint)
+  // The list failing is no reason to refuse a coin: its own lookup comes next.
+  let coin = (await launches().catch(() => [])).find((c) => c.baseMint === mint)
   if (!coin) {
-    const res = await fetch(`/api/launch/${mint}`)
-    if (!res.ok) {
-      view.innerHTML = '<p class="skel">No pool for this mint. <a href="/">Back to the list</a>.</p>'
+    const res = await fetch(`/api/launch/${mint}`).catch(() => null)
+    if (!res?.ok) {
+      view.innerHTML = res?.status === 404
+        ? '<p class="skel">No pool for this mint. <a href="/">Back to the list</a>.</p>'
+        : '<p class="skel">This coin could not be loaded right now. Try again in a minute, or <a href="/">back to the list</a>.</p>'
       return
     }
     coin = await res.json()
