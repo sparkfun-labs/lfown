@@ -820,7 +820,7 @@ async function renderCoin(mint) {
   const maxBtn = $('#amount-max')
   let latest = null
   // The Jupiter route, when the trade is against SOL or USDC rather than the
-  // ownership coin. Null means the curve is being traded directly.
+  // pair. Null means the coin's own pool is traded directly: curve or DAMM v2.
   let jupPlan = null
 
   const spending = () => (side === 'sell'
@@ -927,12 +927,11 @@ async function renderCoin(mint) {
       try {
         jupPlan = null
         latest = null
-        // A graduated coin no longer trades on its curve: every trade goes through Jupiter,
-        // which routes it over the coin's Meteora pool, paying in its own pair included.
-        // Paying in the pair itself is the curve, SOL included (the SDK wraps it); only a
-        // graduated coin sends that through Jupiter too.
-        const pair = { mint: coin.quoteMint, decimals: state.quoteDecimals, symbol: coin.quoteSymbol }
-        const via = payVia === coin.quoteMint ? (state.isMigrated ? pair : null) : payWith(payVia)
+        // Paying in the pair itself goes straight to the coin's own pool, SOL included (the
+        // SDKs wrap it): the curve, or the DAMM v2 pool once the coin has graduated. Only SOL
+        // or USDC on a coin paired with something else goes through Jupiter — which since
+        // 21 Dec 2026 refuses every LFOwn meme, so the pair is the route that always works.
+        const via = payVia === coin.quoteMint ? null : payWith(payVia)
         let receiving, symbol
 
         if (via) {
@@ -954,7 +953,7 @@ async function renderCoin(mint) {
           symbol = side === 'buy' ? coin.symbol : coin.quoteSymbol
           if (!receiving) {
             // Selling into an empty curve: honest zero rather than a confusing one.
-            out.innerHTML = side === 'sell'
+            out.innerHTML = side === 'sell' && !state.isMigrated
               ? `<span class="warn-text">Nothing to sell against yet — the curve holds no ${esc(coin.quoteSymbol)}.</span>`
               : '<span class="warn-text">That amount is too small to buy anything.</span>'
             return
@@ -964,13 +963,24 @@ async function renderCoin(mint) {
         // Price impact is not shown when there is nothing to say, and is not hidden
         // when there is: a route can cost several percent on a thin coin, and that is
         // real money leaving the wallet quietly.
-        const impact = jupPlan?.impactPct ?? 0
+        const impact = jupPlan?.impactPct ?? latest?.impactPct ?? 0
         out.innerHTML = `
           <div class="line"><span>To receive</span><b>${fmt(receiving, places(receiving))} ${esc(symbol)}</b></div>
           <div class="line"><span>Max slippage</span><b>1%</b></div>` +
           (impact >= 1 ? `<div class="line"><span>Price impact</span><b class="warn-text">${impact.toFixed(2)}%</b></div>` : '')
         action.disabled = false
       } catch (e) {
+        if (e?.code === 'TOKEN_NOT_TRADABLE' && payVia !== coin.quoteMint) {
+          // Not "the swap failed": Jupiter will not touch the coin at all, and the coin's
+          // own pool still trades. Say so, and make the pair one click away.
+          const via = payWith(payVia)?.symbol ?? 'that'
+          const verb = side === 'buy' ? `bought with ${via}` : `sold for ${via}`
+          const instead = side === 'buy' ? `Buy it with ${coin.quoteSymbol}` : `Sell it for ${coin.quoteSymbol}`
+          out.innerHTML = `<span class="warn-text">Jupiter is not trading ${esc(coin.symbol)} right now, so it cannot be ${esc(verb)}. ${esc(instead)} instead — that goes straight to its own pool.</span>
+            <button type="button" class="btn ghost" id="use-pair">Use ${esc(coin.quoteSymbol)}</button>`
+          out.querySelector('#use-pair')?.addEventListener('click', () => payBox.querySelector(`[data-mint="${coin.quoteMint}"]`)?.click())
+          return
+        }
         out.innerHTML = `<span class="warn-text">${esc(explain(e, 'quote'))}</span>`
       }
     }, 350)
@@ -984,9 +994,10 @@ async function renderCoin(mint) {
       const wallet = await ensureWallet()
 
       // One signature either way. Against SOL or USDC that is Jupiter's own route,
-      // which passes through this curve; against the ownership coin it is the curve
-      // on its own. Nothing here is a two-transaction sequence any more, so there is
-      // no half-finished state to explain or recover from.
+      // which passes through this coin's pool; against the pair it is the pool on its
+      // own — the curve, or the DAMM v2 pool once the coin has graduated. Nothing here
+      // is a two-transaction sequence any more, so there is no half-finished state to
+      // explain or recover from.
       status.textContent = 'Building the swap…'
       const tx = jupPlan
         ? await buildSwapTx(jupPlan.quote, wallet.address)

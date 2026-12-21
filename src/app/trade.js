@@ -1,13 +1,14 @@
-// LFOwn — trading a coin while it is still on its bonding curve.
+// LFOwn — trading a coin, on its bonding curve or in the pool it graduated into.
 //
-// Quotes come from the SDK's own curve maths against the live pool state, not from
-// a router: before graduation the pool is not on any DEX, so nothing else can price it.
+// Quotes come from the SDK's own maths against the live pool state, not from a router:
+// before graduation the pool is not on any DEX, so nothing else can price it, and after
+// graduation the DAMM v2 pool is priced the same way (src/lib/damm-swap.mjs) — since
+// 21 Dec 2026 Jupiter refuses every LFOwn meme, and the pool is the one route left.
 
 import { Connection, PublicKey, Transaction } from '@solana/web3.js'
 import { rpcFetch } from './rpc.js'
 import {
   DynamicBondingCurveClient, SwapMode, getPriceFromSqrtPrice, getSwapQuoteTransferFees,
-  deriveDammV2PoolAddress, DAMM_V2_MIGRATION_FEE_ADDRESS, MigrationFeeOption,
 } from '@meteora-ag/dynamic-bonding-curve-sdk'
 import BN from 'bn.js'
 import { COIN_DECIMALS, tokenDecimals, tokenUnit } from '../lib/config.mjs'
@@ -93,8 +94,27 @@ function transferFeesFor(pool, config) {
   return transferFees.get(key)
 }
 
-/** What this trade would return, priced on the curve as it stands right now. */
-export async function quote({ pool, config }, { amountIn, sellingBase, slippageBps = 100 }) {
+/**
+ * A graduated coin's DAMM v2 pool, its mints and the epoch. The mints and epoch are
+ * read once per page; the pool itself is read again for every quote, because every
+ * trade anyone makes moves its price.
+ */
+let damm = null
+async function dammOf(state, { fresh = true } = {}) {
+  const lib = await import('../lib/damm-swap.mjs')
+  const key = state.pool.baseMint.toBase58()
+  if (damm?.key !== key) damm = { key, lib, loaded: await lib.loadDamm(connection, state) }
+  else if (fresh) damm.loaded = await lib.loadDamm(connection, state, damm.loaded)
+  return damm
+}
+
+/**
+ * What this trade would return, priced as the pool stands right now: the curve, or
+ * once the coin has graduated, its DAMM v2 pool. Paid in the coin's own pair either way.
+ */
+export async function quote(state, { amountIn, sellingBase, slippageBps = 100 }) {
+  if (state.isMigrated) return quoteGraduated(state, { amountIn, sellingBase, slippageBps })
+  const { pool, config } = state
   const [currentPoint, fees] = await Promise.all([connection.getSlot().then((s) => new BN(s)), transferFeesFor(pool, config)])
   const { inUnit, outUnit } = units(config.quoteMint, sellingBase)
   const result = await client.pool.swapQuote2({
@@ -114,6 +134,21 @@ export async function quote({ pool, config }, { amountIn, sellingBase, slippageB
     out: Number(result.outputAmount ?? result.amountOut ?? 0) / outUnit,
     minimumOut: Number(result.minimumAmountOut ?? 0) / outUnit,
     consumed: Number(result.actualInputAmount ?? result.amountIn ?? 0) / inUnit,
+  }
+}
+
+/** The same, against the DAMM v2 pool a graduated coin trades in. Exact-in, never trimmed. */
+async function quoteGraduated(state, { amountIn, sellingBase, slippageBps }) {
+  const { inUnit, outUnit } = units(state.config.quoteMint, sellingBase)
+  const { lib, loaded } = await dammOf(state)
+  const raw = BigInt(Math.floor(amountIn * inUnit))
+  if (raw <= 0n) return { out: 0, minimumOut: 0, consumed: 0, impactPct: 0 }
+  const result = await lib.quoteDamm(connection, loaded, { baseMint: state.pool.baseMint, amountIn: raw, sellingBase, slippageBps })
+  return {
+    out: Number(result.out) / outUnit,
+    minimumOut: Number(result.minimumOut) / outUnit,
+    consumed: amountIn,
+    impactPct: result.impactPct,
   }
 }
 
@@ -201,13 +236,9 @@ export async function vaultFees({ pool }, { vault, creator, lp = null }) {
  * only the curve's counters would show a graduated coin earning nothing.
  */
 export async function graduatedFees({ pool, config }, owner) {
-  const { lpPositions } = await import('../lib/lp-fees.mjs')
+  const [{ lpPositions }, { dammPoolAddress }] = await Promise.all([import('../lib/lp-fees.mjs'), import('../lib/damm-swap.mjs')])
   // Which DAMM v2 config the pool migrated into follows its DBC config's fee option.
-  const dammPool = deriveDammV2PoolAddress(
-    DAMM_V2_MIGRATION_FEE_ADDRESS[Number(config.migrationFeeOption ?? MigrationFeeOption.FixedBps100)],
-    pool.baseMint,
-    config.quoteMint,
-  ).toBase58()
+  const dammPool = dammPoolAddress(pool, config).toBase58()
 
   const mine = (await lpPositions(connection, owner)).filter((p) => p.pool === dammPool)
   return mine[0] ?? null
@@ -391,21 +422,31 @@ export async function packClaims(entries, { creator }) {
   return batches
 }
 
-/** Builds the swap for the wallet to sign. */
-export async function buildSwap({ address, config }, { owner, amountIn, minimumOut, sellingBase }) {
+/** Builds the swap for the wallet to sign: on the curve, or in the graduated pool. */
+export async function buildSwap(state, { owner, amountIn, minimumOut, sellingBase }) {
+  const { address, config } = state
   const { inUnit, outUnit } = units(config.quoteMint, sellingBase)
-  const tx = await client.pool.swap2({
-    owner: new PublicKey(owner),
-    payer: new PublicKey(owner),
-    pool: address,
-    amountIn: new BN(Math.floor(amountIn * inUnit)),
-    minimumAmountOut: new BN(Math.floor((minimumOut ?? 0) * outUnit)),
-    swapMode: SwapMode.PartialFill,
-    swapBaseForQuote: sellingBase,
-    referralTokenAccount: null,
-  })
+  const raw = { amountIn: Math.floor(amountIn * inUnit), minimumOut: Math.floor((minimumOut ?? 0) * outUnit) }
+  const tx = state.isMigrated
+    ? await buildGraduatedSwap(state, { owner, amountIn: BigInt(raw.amountIn), minimumOut: BigInt(raw.minimumOut), sellingBase })
+    : await client.pool.swap2({
+        owner: new PublicKey(owner),
+        payer: new PublicKey(owner),
+        pool: address,
+        amountIn: new BN(raw.amountIn),
+        minimumAmountOut: new BN(raw.minimumOut),
+        swapMode: SwapMode.PartialFill,
+        swapBaseForQuote: sellingBase,
+        referralTokenAccount: null,
+      })
   const { blockhash } = await connection.getLatestBlockhash('confirmed')
   tx.recentBlockhash = blockhash
   tx.feePayer = new PublicKey(owner)
   return tx
+}
+
+async function buildGraduatedSwap(state, { owner, amountIn, minimumOut, sellingBase }) {
+  // The pool's vaults and mints never change, so the copy the quote read will do.
+  const { lib, loaded } = await dammOf(state, { fresh: false })
+  return lib.buildDammSwap(connection, loaded, { owner, baseMint: state.pool.baseMint, amountIn, minimumOut, sellingBase })
 }

@@ -67,6 +67,11 @@ async function jup(path, init) {
   const body = await res.json().catch(() => null)
   if (res.ok) return body
   if (body?.errorCode === 'NO_ROUTES_FOUND') throw new Error('Jupiter has no route for that pair right now.')
+  // Since 21 Dec 2026 Jupiter says this for every LFOwn meme, curve or graduated, while
+  // still routing the coins they are paired with. Marked so a screen can offer the pair.
+  if (body?.errorCode === 'TOKEN_NOT_TRADABLE') {
+    throw Object.assign(new Error('Jupiter is not trading this coin right now.'), { code: 'TOKEN_NOT_TRADABLE' })
+  }
   throw new Error(body?.error ?? `Jupiter returned ${res.status}.`)
 }
 
