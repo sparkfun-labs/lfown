@@ -594,6 +594,7 @@ async function renderCoin(mint) {
   }
 
   const { planTwoStep, runTwoStep, pairToPay } = await import('./two-step.js')
+  const { daoCoin, USDC } = await import('../lib/futarchy-amm.mjs')
   const { PAY_WITH, payWith, quoteSwap, buildSwapTx, balanceOf,
           GAS_RESERVE, COIN_DECIMALS } = await money
   // Laid out as traders expect a token page: the coin and its numbers across the top, the
@@ -1035,13 +1036,17 @@ async function renderCoin(mint) {
       } catch (e) {
         if (run !== quoteRun) return
         if (['TOKEN_NOT_TRADABLE', 'NO_ROUTES_FOUND'].includes(e?.code) && payVia !== coin.quoteMint) {
-          // Not even the pair has a route (LFOWN's own case), so there is no trip to make.
+          // Not even the pair has a route (ACCRUE, or SOL into LFOWN), so there is no trip.
           // The coin's own pool still trades. Say so, and make the pair one click away.
           const via = payWith(payVia)?.symbol ?? 'that'
           const verb = side === 'buy' ? `bought with ${via}` : `sold for ${via}`
+          // SOL has no way into LFOWN, but USDC does: straight through its DAO's pool.
+          const viaUsdc = payVia !== USDC && daoCoin(USDC, coin.quoteMint)
           const instead = side === 'buy' ? `Buy it with ${coin.quoteSymbol}` : `Sell it for ${coin.quoteSymbol}`
-          out.innerHTML = `<span class="warn-text">Jupiter has no route for ${esc(coin.quoteSymbol)} right now, so ${esc(coin.symbol)} cannot be ${esc(verb)}. ${esc(instead)} instead — that goes straight to its own pool.</span>
-            <button type="button" class="btn ghost" id="use-pair">Use ${esc(coin.quoteSymbol)}</button>`
+          out.innerHTML = `<span class="warn-text">There is no ${esc(via)} route for ${esc(coin.quoteSymbol)} right now, so ${esc(coin.symbol)} cannot be ${esc(verb)}. ${esc(instead)} instead — that goes straight to its own pool.</span>
+            <button type="button" class="btn ghost" id="use-pair">Use ${esc(coin.quoteSymbol)}</button>${
+              viaUsdc ? '<button type="button" class="btn ghost" id="use-usdc">Use USDC</button>' : ''}`
+          out.querySelector('#use-usdc')?.addEventListener('click', () => payBox.querySelector(`[data-mint="${USDC}"]`)?.click())
           out.querySelector('#use-pair')?.addEventListener('click', () => payBox.querySelector(`[data-mint="${coin.quoteMint}"]`)?.click())
           return
         }

@@ -20,7 +20,9 @@
 // tops up only the shortfall, so a launch that fails after the swap costs a retry
 // and nothing else.
 
-import { PublicKey, VersionedTransaction } from '@solana/web3.js'
+import { Connection, PublicKey, VersionedTransaction } from '@solana/web3.js'
+import { rpcFetch } from './rpc.js'
+import { daoCoin, quoteDao, buildDaoSwap } from '../lib/futarchy-amm.mjs'
 import { COIN_DECIMALS, tokenDecimals } from '../lib/config.mjs'
 
 export const NATIVE_SOL = 'So11111111111111111111111111111111111111112'
@@ -115,11 +117,39 @@ export async function rawBalanceOf(connection, owner, mint, { native = false } =
  *
  * Jupiter routes through the bonding curve itself, so a route between SOL or USDC
  * and one of these coins is a single transaction that still pays the pool's fees.
+ *
+ * LFOWN against USDC is the exception: when Jupiter has no route for it, it trades straight
+ * against its DAO's own pool. Same shape back, so nothing that spends a quote can tell.
  */
+let ownConnection = null
+const chain = () => (ownConnection ??= new Connection(`${location.origin}/api/rpc`, { commitment: 'confirmed', fetch: rpcFetch }))
+// Pairs Jupiter has already turned down on this page, so each figure typed does not ask again.
+const unrouted = new Set()
+
 export async function quoteSwap({ inMint, inDecimals = COIN_DECIMALS, outMint, outDecimals = COIN_DECIMALS, uiAmount, slippageBps = 100 }) {
   const amount = Math.floor(uiAmount * 10 ** inDecimals)
   if (!(amount > 0)) throw new Error('Enter an amount.')
-  const q = await jup(`/quote?inputMint=${inMint}&outputMint=${outMint}&amount=${amount}&slippageBps=${slippageBps}`)
+  const viaDao = async () => {
+    const dao = await quoteDao(chain(), { inMint, outMint, amountIn: BigInt(amount), slippageBps })
+    return {
+      quote: { dao },
+      in: amount / 10 ** inDecimals,
+      out: Number(dao.out) / 10 ** outDecimals,
+      minimumOut: Number(dao.minimumOut) / 10 ** outDecimals,
+      impactPct: dao.impactPct,
+      route: 'MetaDAO',
+    }
+  }
+  const key = `${inMint}:${outMint}`
+  if (unrouted.has(key)) return viaDao()
+  let q
+  try {
+    q = await jup(`/quote?inputMint=${inMint}&outputMint=${outMint}&amount=${amount}&slippageBps=${slippageBps}`)
+  } catch (e) {
+    if (!['NO_ROUTES_FOUND', 'TOKEN_NOT_TRADABLE'].includes(e?.code) || !daoCoin(inMint, outMint)) throw e
+    unrouted.add(key)
+    return viaDao()
+  }
   return {
     quote: q,
     in: amount / 10 ** inDecimals,
@@ -170,8 +200,9 @@ export async function inputFor({ pay, coinMint, want, headroom = 0.03, slippageB
   return priced
 }
 
-/** The signed-by-nobody swap transaction Jupiter built for this exact quote. */
+/** The signed-by-nobody swap transaction for this exact quote: Jupiter's, or the DAO pool's own. */
 export async function buildSwapTx(quote, owner) {
+  if (quote.dao) return buildDaoSwap(chain(), quote.dao, owner)
   const body = await jup('/swap', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
