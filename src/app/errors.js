@@ -62,7 +62,8 @@ export function readable(error) {
   if (/Blockhash not found|block height exceeded|BlockhashNotFound/i.test(raw)) {
     return 'The transaction expired before it reached the network. Try again.'
   }
-  if (/0x1771|SlippageToleranceExceeded|ExceededSlippage/i.test(raw)) {
+  // A transaction that failed after landing has no logs here, only the code: 6001 is 0x1771.
+  if (/0x1771|"Custom":6001\b|SlippageToleranceExceeded|ExceededSlippage/i.test(raw)) {
     return 'The price moved past your slippage while you were signing. Try again.'
   }
   if (/already in use|AccountAlreadyInitialized/i.test(raw)) {

@@ -81,7 +81,7 @@ export async function loadPool(poolAddress) {
 /**
  * The Token-2022 transfer fees a quote on this pool must account for: the pair's (PUMP,
  * a stock, a PreStock) and the coin's own. SDK 2.0 refuses to quote a Token-2022 pair
- * without them, and with them `outputAmount` is what actually lands. Read once per pool
+ * without them, and with them `excludedTransferFeeAmountOut` is what lands. Read once per pool
  * and page: they change at most once an epoch.
  */
 const transferFees = new Map()
@@ -131,9 +131,11 @@ export async function quote(state, { amountIn, sellingBase, slippageBps = 100 })
     ...fees,
   })
   return {
-    out: Number(result.outputAmount ?? result.amountOut ?? 0) / outUnit,
+    // The pool's own figure is before the output mint's transfer fee; this is what lands.
+    out: Number(result.excludedTransferFeeAmountOut ?? result.outputAmount ?? 0) / outUnit,
     minimumOut: Number(result.minimumAmountOut ?? 0) / outUnit,
-    consumed: Number(result.actualInputAmount ?? result.amountIn ?? 0) / inUnit,
+    // Less than was offered when the curve fills first; the rest never leaves the wallet.
+    consumed: Number(result.includedTransferFeeAmountIn ?? 0) / inUnit,
   }
 }
 

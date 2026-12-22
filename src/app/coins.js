@@ -593,6 +593,7 @@ async function renderCoin(mint) {
     return
   }
 
+  const { planTwoStep, runTwoStep, pairToPay } = await import('./two-step.js')
   const { PAY_WITH, payWith, quoteSwap, buildSwapTx, balanceOf,
           GAS_RESERVE, COIN_DECIMALS } = await money
   // Laid out as traders expect a token page: the coin and its numbers across the top, the
@@ -845,6 +846,16 @@ async function renderCoin(mint) {
   // The Jupiter route, when the trade is against SOL or USDC rather than the
   // pair. Null means the coin's own pool is traded directly: curve or DAMM v2.
   let jupPlan = null
+  // The same trade through the pair, in two steps, when Jupiter will not take the coin
+  // itself. two-step.js explains why it is two.
+  let viaPlan = null
+  // Jupiter refuses coins outright rather than amounts, so once is enough to ask.
+  let jupRefuses = false
+  // Quotes overlap when someone types quickly; only the last one asked for may be shown.
+  let quoteRun = 0
+  // A trade is being signed: a fresh quote must not hand the button back in the middle.
+  let trading = false
+  const pair = { mint: coin.quoteMint, symbol: coin.quoteSymbol, decimals: state.quoteDecimals }
 
   const spending = () => (side === 'sell'
     ? coin.symbol
@@ -874,6 +885,7 @@ async function renderCoin(mint) {
     payBox.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
       payVia = b.dataset.mint
       jupPlan = null
+      viaPlan = null
       paintPay()
       syncLabels()
       amount.dispatchEvent(new Event('input'))
@@ -934,6 +946,7 @@ async function renderCoin(mint) {
     side = b.dataset.side
     document.querySelectorAll('#trade-panel .tabs button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)))
     jupPlan = null
+    viaPlan = null
     paintPay()
     syncLabels()
     amount.dispatchEvent(new Event('input'))
@@ -942,6 +955,7 @@ async function renderCoin(mint) {
   let timer
   amount.addEventListener('input', () => {
     clearTimeout(timer)
+    const run = ++quoteRun
     const value = Number(amount.value)
     if (!value || value <= 0) { out.textContent = 'Enter an amount.'; action.disabled = true; return }
     out.textContent = 'Pricing…'
@@ -949,30 +963,49 @@ async function renderCoin(mint) {
     timer = setTimeout(async () => {
       try {
         jupPlan = null
+        viaPlan = null
         latest = null
         // Paying in the pair itself goes straight to the coin's own pool, SOL included (the
-        // SDKs wrap it): the curve, or the DAMM v2 pool once the coin has graduated. Only SOL
-        // or USDC on a coin paired with something else goes through Jupiter — which since
-        // 21 Dec 2026 refuses every LFOwn meme, so the pair is the route that always works.
+        // SDKs wrap it): the curve, or the DAMM v2 pool once the coin has graduated. SOL or
+        // USDC on a coin paired with something else goes through Jupiter in one transaction
+        // when Jupiter takes the coin, and through the pair in two when it does not — which
+        // since 21 Dec 2026 is every LFOwn meme.
         const via = payVia === coin.quoteMint ? null : payWith(payVia)
         let receiving, symbol
+        let direct = null, twoStep = null, own = null
 
         if (via) {
           // One route, one transaction. Jupiter goes through this very curve, so the
           // pool still charges its fees — and a single end-to-end quote applies the
           // slippage allowance once rather than stacking it across two hops.
-          jupPlan = await quoteSwap(side === 'buy'
-            ? { inMint: via.mint, inDecimals: via.decimals, outMint: coin.baseMint, outDecimals: COIN_DECIMALS, uiAmount: value }
-            : { inMint: coin.baseMint, inDecimals: COIN_DECIMALS, outMint: via.mint, outDecimals: via.decimals, uiAmount: value })
-          receiving = jupPlan.out
+          if (!jupRefuses) {
+            direct = await quoteSwap(side === 'buy'
+              ? { inMint: via.mint, inDecimals: via.decimals, outMint: coin.baseMint, outDecimals: COIN_DECIMALS, uiAmount: value }
+              : { inMint: coin.baseMint, inDecimals: COIN_DECIMALS, outMint: via.mint, outDecimals: via.decimals, uiAmount: value })
+              .catch((e) => {
+                if (e?.code === 'TOKEN_NOT_TRADABLE') jupRefuses = true
+                else if (e?.code !== 'NO_ROUTES_FOUND') throw e
+                return null
+              })
+            if (run !== quoteRun) return
+          }
+          if (!direct) {
+            twoStep = await planTwoStep({ side, uiAmount: value, pay: via, pair, quotePool: (q) => quote(state, q) })
+          }
+          if (run !== quoteRun) return
+          receiving = (direct ?? twoStep).out
           symbol = side === 'buy' ? coin.symbol : via.symbol
           if (!receiving) {
-            out.innerHTML = `<span class="warn-text">No route for that amount right now.</span>`
+            // A sale through the pair that brings in none of it is the empty curve, not the route.
+            out.innerHTML = side === 'sell' && twoStep && !twoStep.first && !state.isMigrated
+              ? `<span class="warn-text">Nothing to sell against yet — the curve holds no ${esc(coin.quoteSymbol)}.</span>`
+              : '<span class="warn-text">No route for that amount right now.</span>'
             return
           }
         } else {
-          latest = await quote(state, { amountIn: value, sellingBase: side === 'sell' })
-          receiving = latest.out
+          own = await quote(state, { amountIn: value, sellingBase: side === 'sell' })
+          if (run !== quoteRun) return
+          receiving = own.out
           symbol = side === 'buy' ? coin.symbol : coin.quoteSymbol
           if (!receiving) {
             // Selling into an empty curve: honest zero rather than a confusing one.
@@ -986,20 +1019,28 @@ async function renderCoin(mint) {
         // Price impact is not shown when there is nothing to say, and is not hidden
         // when there is: a route can cost several percent on a thin coin, and that is
         // real money leaving the wallet quietly.
-        const impact = jupPlan?.impactPct ?? latest?.impactPct ?? 0
+        jupPlan = direct
+        viaPlan = twoStep
+        latest = own
+        const impact = (direct ?? twoStep ?? own).impactPct ?? 0
         out.innerHTML = `
           <div class="line"><span>To receive</span><b>${fmt(receiving, places(receiving))} ${esc(symbol)}</b></div>
-          <div class="line"><span>Max slippage</span><b>1%</b></div>` +
-          (impact >= 1 ? `<div class="line"><span>Price impact</span><b class="warn-text">${impact.toFixed(2)}%</b></div>` : '')
-        action.disabled = false
+          <div class="line"><span>Max slippage</span><b>${twoStep ? '1% per step' : '1%'}</b></div>` +
+          (impact >= 1 ? `<div class="line"><span>Price impact</span><b class="warn-text">${impact.toFixed(2)}%</b></div>` : '') +
+          (twoStep ? `<div class="line"><span>Route</span><b>${esc((side === 'buy' ? [via.symbol, pair.symbol, coin.symbol] : [coin.symbol, pair.symbol, via.symbol]).join(' → '))}</b></div>
+          <div class="line"><span>Signatures</span><b>2</b></div>` : '') +
+          (twoStep?.leftover > twoStep?.first?.out * 0.005
+            ? `<div class="line"><span>Curve nearly full</span><b class="warn-text">${fmt(twoStep.leftover, places(twoStep.leftover))} ${esc(pair.symbol)} stays in your wallet</b></div>` : '')
+        action.disabled = trading
       } catch (e) {
-        if (e?.code === 'TOKEN_NOT_TRADABLE' && payVia !== coin.quoteMint) {
-          // Not "the swap failed": Jupiter will not touch the coin at all, and the coin's
-          // own pool still trades. Say so, and make the pair one click away.
+        if (run !== quoteRun) return
+        if (['TOKEN_NOT_TRADABLE', 'NO_ROUTES_FOUND'].includes(e?.code) && payVia !== coin.quoteMint) {
+          // Not even the pair has a route (LFOWN's own case), so there is no trip to make.
+          // The coin's own pool still trades. Say so, and make the pair one click away.
           const via = payWith(payVia)?.symbol ?? 'that'
           const verb = side === 'buy' ? `bought with ${via}` : `sold for ${via}`
           const instead = side === 'buy' ? `Buy it with ${coin.quoteSymbol}` : `Sell it for ${coin.quoteSymbol}`
-          out.innerHTML = `<span class="warn-text">Jupiter is not trading ${esc(coin.symbol)} right now, so it cannot be ${esc(verb)}. ${esc(instead)} instead — that goes straight to its own pool.</span>
+          out.innerHTML = `<span class="warn-text">Jupiter has no route for ${esc(coin.quoteSymbol)} right now, so ${esc(coin.symbol)} cannot be ${esc(verb)}. ${esc(instead)} instead — that goes straight to its own pool.</span>
             <button type="button" class="btn ghost" id="use-pair">Use ${esc(coin.quoteSymbol)}</button>`
           out.querySelector('#use-pair')?.addEventListener('click', () => payBox.querySelector(`[data-mint="${coin.quoteMint}"]`)?.click())
           return
@@ -1009,18 +1050,87 @@ async function renderCoin(mint) {
     }, 350)
   })
 
+  function finished(signature) {
+    track('traded')
+    status.innerHTML = `Done — <a href="https://solscan.io/tx/${signature}" target="_blank" rel="noopener">${signature.slice(0, 8)}…${signature.slice(-8)}</a>`
+    // A quote still on its way was for the amount just traded.
+    clearTimeout(timer)
+    quoteRun++
+    amount.value = ''
+    out.textContent = 'Enter an amount.'
+    action.disabled = true
+    setTimeout(async () => {
+      // The balance on the label row is now wrong by exactly what was just traded.
+      paintHeld()
+      await refreshStats()
+      await nudgeGraduation()
+    }, 2000)
+  }
+
+  /**
+   * The first step landed and the second did not: the wallet holds the pair. A buy is one
+   * ordinary purchase from done, so the panel is set up for it. A sale has nothing left
+   * for the panel to do — the coin is sold — so the last swap gets its own button.
+   */
+  function offerToFinish(plan, received, why) {
+    const held = `${fmt(trunc(received, places(received)), places(received))} ${esc(pair.symbol)}`
+    if (plan.side === 'buy') {
+      status.innerHTML = `<span class="warn-text">Step 1 went through: you now hold ${held}. Step 2 did not: ${esc(why)} The amount is filled in above — press Buy to finish.</span>`
+      document.querySelector('#trade-panel .tabs [data-side="buy"]')?.click()
+      payBox.querySelector(`[data-mint="${coin.quoteMint}"]`)?.click()
+      // Written out in full: a small amount of an 8- or 9-decimal pair would print as 1e-7.
+      amount.value = trunc(received, pair.decimals).toFixed(pair.decimals).replace(/\.?0+$/, '')
+      amount.dispatchEvent(new Event('input'))
+      return
+    }
+    status.innerHTML = `<span class="warn-text">${esc(coin.symbol)} is sold: you now hold ${held}. Swapping it into ${esc(plan.pay.symbol)} did not go through: ${esc(why)}</span>
+      <button type="button" class="btn ghost" id="finish-sale">Swap ${held} to ${esc(plan.pay.symbol)}</button>`
+    status.querySelector('#finish-sale').addEventListener('click', async (ev) => {
+      ev.currentTarget.disabled = true
+      trading = true
+      action.disabled = true
+      try {
+        const wallet = await ensureWallet()
+        // No floor from the first attempt: the price may have left it for good. The wallet
+        // shows what this one returns, and it is still held to 1%.
+        finished(await pairToPay({
+          connection, wallet, pay: plan.pay, pair, uiAmount: received, floor: 0,
+          say: (text) => { status.textContent = text.charAt(0).toUpperCase() + text.slice(1) },
+        }))
+      } catch (e) {
+        const reason = explain(e, 'finishing the sale')
+        if (e?.code === 'UNCONFIRMED') status.innerHTML = `<span class="warn-text">${esc(reason)}</span>`
+        else offerToFinish(plan, received, reason)
+      } finally {
+        trading = false
+      }
+    })
+  }
+
   action.addEventListener('click', async () => {
     action.disabled = true
+    trading = true
+    // Held here: typing in the field while the wallet is open replaces the one on screen.
+    const plan = viaPlan
     track('trade_click')
     try {
       status.textContent = 'Connecting wallet…'
       const wallet = await ensureWallet()
 
-      // One signature either way. Against SOL or USDC that is Jupiter's own route,
+      if (plan) {
+        finished(await runTwoStep({
+          plan, coin, connection, wallet,
+          quotePool: (q) => quote(state, q),
+          buildPool: (o) => buildSwap(state, o),
+          refresh: async () => Object.assign(state, await loadPool(coin.pool)),
+          say: (text) => { status.textContent = text },
+        }))
+        return
+      }
+
+      // One signature otherwise. Against SOL or USDC that is Jupiter's own route,
       // which passes through this coin's pool; against the pair it is the pool on its
-      // own — the curve, or the DAMM v2 pool once the coin has graduated. Nothing here
-      // is a two-transaction sequence any more, so there is no half-finished state to
-      // explain or recover from.
+      // own — the curve, or the DAMM v2 pool once the coin has graduated.
       status.textContent = 'Building the swap…'
       const tx = jupPlan
         ? await buildSwapTx(jupPlan.quote, wallet.address)
@@ -1032,19 +1142,19 @@ async function renderCoin(mint) {
           })
       status.textContent = 'Waiting for your signature…'
       const signature = await wallet.signAndSend(tx, connection)
-      track('traded')
-      status.innerHTML = `Done — <a href="https://solscan.io/tx/${signature}" target="_blank" rel="noopener">${signature.slice(0, 8)}…${signature.slice(-8)}</a>`
-      amount.value = ''
-      out.textContent = 'Enter an amount.'
-      setTimeout(async () => {
-        // The balance on the label row is now wrong by exactly what was just traded.
-        paintHeld()
-        await refreshStats()
-        await nudgeGraduation()
-      }, 2000)
+      finished(signature)
     } catch (e) {
-      status.innerHTML = `<span class="warn-text">${esc(explain(e, 'trade'))}</span>`
+      const why = explain(e, 'trade')
+      trading = false
+      if (e?.received > 0) {
+        paintHeld()
+        offerToFinish(plan, e.received, why)
+        return
+      }
+      status.innerHTML = `<span class="warn-text">${esc(why)}</span>`
       action.disabled = false
+    } finally {
+      trading = false
     }
   })
 }

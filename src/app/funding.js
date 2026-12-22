@@ -66,9 +66,12 @@ async function jup(path, init) {
   }
   const body = await res.json().catch(() => null)
   if (res.ok) return body
-  if (body?.errorCode === 'NO_ROUTES_FOUND') throw new Error('Jupiter has no route for that pair right now.')
+  if (body?.errorCode === 'NO_ROUTES_FOUND') {
+    throw Object.assign(new Error('Jupiter has no route for that pair right now.'), { code: 'NO_ROUTES_FOUND' })
+  }
   // Since 21 Dec 2026 Jupiter says this for every LFOwn meme, curve or graduated, while
-  // still routing the coins they are paired with. Marked so a screen can offer the pair.
+  // still routing the coins they are paired with. Marked so a screen can go through the
+  // pair instead: see two-step.js.
   if (body?.errorCode === 'TOKEN_NOT_TRADABLE') {
     throw Object.assign(new Error('Jupiter is not trading this coin right now.'), { code: 'TOKEN_NOT_TRADABLE' })
   }
@@ -93,6 +96,18 @@ export async function balanceOf(connection, owner, mint, { native = false } = {}
   } catch {
     return 0
   }
+}
+
+/**
+ * The same in raw units, for measuring what a swap brought in. A tokenized stock can carry
+ * a display multiplier (a split, a dividend) that `uiAmount` includes and no swap does.
+ * Unlike balanceOf it throws: zero here would count the whole balance as just received.
+ */
+export async function rawBalanceOf(connection, owner, mint, { native = false } = {}) {
+  const pubkey = new PublicKey(owner)
+  if (native) return BigInt(await connection.getBalance(pubkey))
+  const { value } = await connection.getParsedTokenAccountsByOwner(pubkey, { mint: new PublicKey(mint) })
+  return value.reduce((sum, a) => sum + BigInt(a.account.data.parsed.info.tokenAmount.amount), 0n)
 }
 
 /**
@@ -171,7 +186,7 @@ export async function buildSwapTx(quote, owner) {
   // before the person is asked to approve anything.
   if (body.simulationError) {
     const detail = body.simulationError.error ?? body.simulationError.errorCode ?? ''
-    throw new Error(`The swap would fail: ${detail || 'check your balance'}.`)
+    throw Object.assign(new Error(`The swap would fail: ${detail || 'check your balance'}.`), { code: 'WOULD_FAIL' })
   }
   return VersionedTransaction.deserialize(Uint8Array.from(atob(body.swapTransaction), (c) => c.charCodeAt(0)))
 }
@@ -185,13 +200,15 @@ export async function buildSwapTx(quote, owner) {
 export async function confirm(connection, signature, { timeoutMs = 90_000, what = 'The swap' } = {}) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    const { value } = await connection.getSignatureStatuses([signature])
+    // A read that fails says nothing about the transaction, which is already on its way:
+    // giving up here would report as failed something that may well land.
+    const { value } = await connection.getSignatureStatuses([signature]).catch(() => ({ value: null }))
     const status = value?.[0]
     if (status?.err) throw new Error(`${what} failed on chain: ${JSON.stringify(status.err)}`)
     if (status?.confirmationStatus === 'confirmed' || status?.confirmationStatus === 'finalized') return
     await new Promise((r) => setTimeout(r, 1200))
   }
-  throw new Error(`${what} has not confirmed yet. Check your wallet before trying again.`)
+  throw Object.assign(new Error(`${what} has not confirmed yet — check your wallet before trying again.`), { code: 'UNCONFIRMED' })
 }
 
 /**
